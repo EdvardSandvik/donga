@@ -1,0 +1,19 @@
+# Tokyo Night (as in Omarchy)
+[theme]
+base = "dark"
+primaryColor = "#7aa2f7"
+backgroundColor = "#1a1b26"
+secondaryBackgroundColor = "#16161e"
+textColor = "#a9b1d6"
+font = "monospace"
+codeFont = "monospace"
+baseRadius = "none"
+borderColor = "#32344a"
+showWidgetBorder = true
+showSidebarBorder = true
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

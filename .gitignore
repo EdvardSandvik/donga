@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+output/
+*.gpx
+*.GPX
+.env
+.env.*
+.streamlit/secrets.toml
+.DS_Store
