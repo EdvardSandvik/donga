@@ -234,6 +234,31 @@ def _tod(sec: float) -> dtime:
     return dtime(sec // 3600, sec % 3600 // 60, sec % 60)
 
 
+def _parse_time(text: str) -> int | None:
+    """'1:02:30', '62:30', '3750' (or with '.' instead of ':') -> seconds; None if invalid."""
+    parts = text.strip().replace(".", ":").split(":")
+    if not 1 <= len(parts) <= 3 or not all(p.strip().isdigit() for p in parts):
+        return None
+    sec = 0
+    for p in parts:
+        sec = sec * 60 + int(p)
+    return sec
+
+
+def _crop_text_changed(key: str, end: dtime) -> None:
+    """Typed start/end -> crop slider (runs before the rerun, so it may set the slider)."""
+    lo, hi = st.session_state[f"crop_{key}"]
+    a, b = _parse_time(st.session_state[f"cs_{key}"]), _parse_time(st.session_state[f"ce_{key}"])
+    if a is None or b is None:
+        st.toast("Ugyldig tid – skriv f.eks. 1:02:30, 62:30 eller 3750")
+        return
+    a, b = min(a, _secs(end)), min(b, _secs(end))
+    if a >= b:
+        st.toast("Start må være før slutt")
+        return
+    st.session_state[f"crop_{key}"] = (_tod(a), _tod(b))
+
+
 # The analysis is cached in stages so that changing a cheap setting (segments, grade, course
 # reference, ...) does not redo the expensive loop / gate detection.
 @st.cache_data(show_spinner=False)
@@ -352,10 +377,21 @@ with tab_crop:
             st.caption(f"Fil: {plots.fmt_time(tr.t[-1])} · {len(laps)} runder funnet")
             st.checkbox("Fjern stillstand i start/slutt", True, key=f"still_{key}")
             end = _tod(tr.t[-1])
-            st.slider("Start – slutt", dtime(0, 0, 0), end, (_tod(t0), _tod(t1)),
-                      step=timedelta(seconds=1), format="HH:mm:ss", key=f"crop_{key}")
+            ck = f"crop_{key}"
+            st.session_state.setdefault(ck, (_tod(t0), _tod(t1)))
+            st.slider("Start – slutt", dtime(0, 0, 0), end, step=timedelta(seconds=1),
+                      format="HH:mm:ss", key=ck)
+            # typed times, kept in step with the slider (for small, exact changes)
+            lo, hi = st.session_state[ck]
+            st.session_state[f"cs_{key}"] = lo.strftime("%H:%M:%S")
+            st.session_state[f"ce_{key}"] = hi.strftime("%H:%M:%S")
+            i1, i2 = st.columns(2)
+            i1.text_input("Start", key=f"cs_{key}", on_change=_crop_text_changed, args=(key, end),
+                          help="Skriv tid: 1:02:30, 62:30 eller 3750 (sekunder)")
+            i2.text_input("Slutt", key=f"ce_{key}", on_change=_crop_text_changed, args=(key, end),
+                          help="Skriv tid: 1:02:30, 62:30 eller 3750 (sekunder)")
             if st.button("Nullstill", key=f"reset_{key}"):
-                st.session_state.pop(f"crop_{key}", None)
+                st.session_state.pop(ck, None)
                 st.rerun()
         a0, a1 = (max(t0, mv[0]), min(t1, mv[1])) if still else (t0, t1)
         m0, m1 = (a0, a1) if still else (t0, t1)
