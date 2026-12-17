@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-> *«Donga du?»* – skiløperslang for å gå på en smell.
+> *«Donga du?»* 
 
 **donga?** viser deg nøyaktig *hvor* du tapte tid i et renn eller en intervalløkt.
 Last opp GPX-filer (fra Strava, Garmin osv.), så finner appen rundene, deler løypa i
