@@ -49,18 +49,36 @@ def _angdiff(a, b):
     return np.abs((a - b + np.pi) % (2 * np.pi) - np.pi)
 
 
+def _close_pairs(s, x, y, h, radius: float, max_angle: float, min_ds: float):
+    """Index pairs (i, j) with s[j] - s[i] > min_ds, closer than radius and heading within
+    max_angle (rad).  Points are sorted by x so each chunk is only compared with the band of
+    points whose x lies within radius, instead of with every point (O(n²))."""
+    o = np.argsort(x, kind="stable")
+    xs, ys, hs, ss = x[o], y[o], h[o], s[o]
+    r2, n = radius * radius, len(xs)
+    ii, jj = [], []
+    for i0 in range(0, n, 256):
+        i1 = min(i0 + 256, n)
+        j0 = int(np.searchsorted(xs, xs[i0] - radius, "left"))
+        j1 = int(np.searchsorted(xs, xs[i1 - 1] + radius, "right"))
+        dx = xs[i0:i1, None] - xs[None, j0:j1]
+        dy = ys[i0:i1, None] - ys[None, j0:j1]
+        ok = (dx * dx + dy * dy < r2) & ((ss[None, j0:j1] - ss[i0:i1, None]) > min_ds)
+        r, c = np.nonzero(ok)
+        r += i0
+        c += j0
+        k = _angdiff(hs[r], hs[c]) < max_angle
+        ii.append(o[r[k]])
+        jj.append(o[c[k]])
+    return np.concatenate(ii), np.concatenate(jj)
+
+
 def estimate_loop_length(tr: Track, step: float = 10.0, min_loop: float = 500.0) -> float | None:
     """Find the loop length from places the track revisits in the same direction."""
     s, x, y = _resample(tr, step)
     h = _heading(x, y)
-    diffs = []
-    for i0 in range(0, len(s), 500):  # chunked pairwise distances
-        sl = slice(i0, i0 + 500)
-        dist = np.hypot(x[sl, None] - x[None, :], y[sl, None] - y[None, :])
-        ok = (dist < 10) & (_angdiff(h[sl, None], h[None, :]) < np.radians(30))
-        ds = s[None, :] - s[sl, None]
-        diffs.append(ds[ok & (ds > min_loop)])
-    diffs = np.concatenate(diffs)
+    i, j = _close_pairs(s, x, y, h, 10.0, np.radians(30), min_loop)
+    diffs = s[j] - s[i]
     if diffs.size < 20:
         return None
     hist, edges = np.histogram(diffs, bins=np.arange(min_loop, diffs.max() + 20, 20))
@@ -205,15 +223,11 @@ def auto_gate_distance(tr: Track, loop_length: float, step: float = 10.0) -> flo
     """
     s, x, y = _resample(tr, step)
     h = _heading(x, y)
-    counts = np.zeros(len(s), dtype=int)
-    for i0 in range(0, len(s), 500):
-        sl = slice(i0, i0 + 500)
-        dist = np.hypot(x[sl, None] - x[None, :], y[sl, None] - y[None, :])
-        ok = (dist < 15) & (_angdiff(h[sl, None], h[None, :]) < np.radians(45))
-        ds = s[None, :] - s[sl, None]
-        # count distinct later laps (pass number) that revisit this point
-        laps = np.where(ok & (ds > 0.5 * loop_length), np.rint(ds / loop_length), 0)
-        counts[sl] = [len(np.unique(r[r > 0])) for r in laps]
-    if counts.max() == 0:
+    i, j = _close_pairs(s, x, y, h, 15.0, np.radians(45), 0.5 * loop_length)
+    if i.size == 0:
         return 0.0
+    # count distinct later laps (pass number) that revisit each point
+    lap = np.rint((s[j] - s[i]) / loop_length).astype(np.int64)
+    key = np.unique(i * (int(lap.max()) + 1) + lap)
+    counts = np.bincount(key // (int(lap.max()) + 1), minlength=len(s))
     return float(s[np.argmax(counts >= counts.max())])

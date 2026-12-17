@@ -1,19 +1,19 @@
 """donga? – web app.  Run:  streamlit run app.py"""
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import streamlit as st
 
 from donga import plots
-from donga.analysis import analyse, full_race, project_all
+from donga.analysis import analyse, detect_loop, full_race, project_all
 from datetime import time as dtime, timedelta
 
 from donga.gpxio import crop, load_gpx, moving_range, speed
-from donga.segments import KINDS, segment_times
 from donga.strava import StravaError, fetch_gpx
 
 st.set_page_config(page_title="donga?", layout="wide")
@@ -136,7 +136,6 @@ if "files" not in st.session_state:
     st.session_state.files = {}  # name -> gpx bytes
     # files given on the command line:  streamlit run app.py -- a.gpx b.gpx
     import sys
-    from pathlib import Path
     for arg in sys.argv[1:]:
         if arg.lower().endswith(".gpx") and Path(arg).is_file():
             st.session_state.files[Path(arg).stem] = Path(arg).read_bytes()
@@ -217,7 +216,12 @@ def load_raw(name, data):
 def crop_settings(key, tr, mv):
     """(start, end, trim_standing) for a file, from session state (defaults: whole file)."""
     rng = st.session_state.get(f"crop_{key}")
-    t0, t1 = (_secs(rng[0]), _secs(rng[1])) if rng else (0.0, float(tr.t[-1]))
+    end = float(tr.t[-1])
+    t0, t1 = (float(_secs(rng[0])), float(_secs(rng[1]))) if rng else (0.0, end)
+    # the slider works in whole seconds: at the file's end it means the end, not a crop (else
+    # the second run would crop a fraction of a second and redo the whole analysis)
+    if rng and rng[1] == _tod(end):
+        t1 = end
     return t0, t1, st.session_state.get(f"still_{key}", True)
 
 
@@ -230,28 +234,61 @@ def _tod(sec: float) -> dtime:
     return dtime(sec // 3600, sec % 3600 // 60, sec % 60)
 
 
-@st.cache_data(show_spinner="Analyserer…")
-def run(files: tuple, loop, sf, grade, min_len, ref, first_from_start, max_laps, segments):
+# The analysis is cached in stages so that changing a cheap setting (segments, grade, course
+# reference, ...) does not redo the expensive loop / gate detection.
+@st.cache_data(show_spinner=False)
+def prepare(files: tuple):
+    """Cropped tracks projected to a common origin."""
     tracks = []
     for name, data, (t0, t1, still) in files:
         tr, _, mv = load_raw(name, data)
         if still:
             t0, t1 = max(t0, mv[0]), min(t1, mv[1])
         tracks.append(crop(tr, t0, t1) if (t0 > 0 or t1 < tr.t[-1]) else tr)
-    res = analyse(project_all(tracks), ref=ref, loop=loop or None,
-                  sf_distance=None if sf < 0 else float(sf),
-                  grade_thr=grade / 100, min_len=min_len, first_from_start=first_from_start,
-                  max_laps=max_laps or None, segments=segments)
+    return project_all(tracks)
+
+
+@st.cache_data(show_spinner="Finner runder…")
+def detect(files: tuple, loop, sf):
+    return detect_loop(prepare(files)[0], loop or None, None if sf < 0 else float(sf))
+
+
+@st.cache_data(show_spinner="Analyserer…")
+def run(files: tuple, loop, sf, grade, min_len, ref, first_from_start, max_laps, segments):
+    res = analyse(prepare(files), ref=ref, grade_thr=grade / 100, min_len=min_len,
+                  first_from_start=first_from_start, max_laps=max_laps or None,
+                  segments=segments, detected=detect(files, loop, sf))
     return res, full_race(res)
 
 
+# Figures and HTML tables are cached by a key describing their inputs, so a click in one tab
+# does not redraw and re-encode the figures in all the other tabs.
+@st.cache_data(max_entries=100, show_spinner=False)
+def _memo(key, _make):
+    return _make()
+
+
+def _png(fig) -> bytes:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=200, bbox_inches="tight")
+    plots.plt.close(fig)  # free the figure: pyplot keeps every open figure alive
+    return buf.getvalue()
+
+
+def show_fig(key: tuple, make, where=st):
+    where.image(_memo(("png", dark) + key, lambda: _png(make())), width="stretch")
+
+
 raw = {k: load_raw(names[k], v) for k, v in st.session_state.files.items()}
+digest = {k: hashlib.md5(v).hexdigest() for k, v in st.session_state.files.items()}
 files = tuple((names[k], v, crop_settings(k, raw[k][0], raw[k][2]))
               for k, v in st.session_state.files.items())
+run_args = (loop, sf, grade, min_len, st.session_state.get("course_ref"), first_from_start,
+            max_laps, (st.session_state.get("custom_segs") or {}).get("spec"))
+run_key = repr((tuple((n, digest[k], c) for k, (n, _, c) in zip(st.session_state.files, files)),
+                run_args))
 try:
-    res, race = run(files, loop, sf, grade, min_len, st.session_state.get("course_ref"),
-                    first_from_start, max_laps,
-                    (st.session_state.get("custom_segs") or {}).get("spec"))
+    res, race = run(files, *run_args)
 except Exception as e:  # noqa: BLE001
     st.error(f"Analysen feilet: {type(e).__name__}: {e}")
     if st.button("Nullstill løypereferanse og segmenter"):
@@ -321,7 +358,9 @@ with tab_crop:
                 st.session_state.pop(f"crop_{key}", None)
                 st.rerun()
         a0, a1 = (max(t0, mv[0]), min(t1, mv[1])) if still else (t0, t1)
-        c2.pyplot(plots.crop_plot(tr.t, v, t0, t1, a0 if still else t0, a1 if still else t1))
+        m0, m1 = (a0, a1) if still else (t0, t1)
+        show_fig(("crop", digest[key], t0, t1, m0, m1),
+                 lambda: plots.crop_plot(tr.t, v, t0, t1, m0, m1), where=c2)
 
 # ---------------------------------------------------------------- time-difference view
 with tab_cmp:
@@ -389,15 +428,21 @@ with tab_cmp:
     st.divider()
     hl = set(highlight) | {f"{h} - {n}" for h in highlight for n in range(1, 50)}
     title = f"Tidsdifferanse i forhold til {ref.label} (null-linjen)"
-    st.pyplot(plots.time_diff_plot(ref, group + [ref], s, ele, segs, title, table=False,
-                                   highlight=hl, bounds=bounds, figsize=(15, 7.5)))
+    show_fig(("diff", run_key, mode, tuple(chosen), ref_label, tuple(highlight)),
+             lambda: plots.time_diff_plot(ref, group + [ref], s, ele, segs, title, table=False,
+                                          highlight=hl, bounds=bounds, figsize=(15, 7.5)))
     st.divider()
     st.subheader("Tid tapt i forhold til null-linjen")
     summary_table(ref, group, s, segs)
 
 # ---------------------------------------------------------------- course
+def show_course_profile():
+    show_fig(("course", run_key), lambda: plots.course_profile(res.course, res.ele, res.segs,
+                                                               title=""))
+
+
 with tab_course:
-    st.pyplot(plots.course_profile(res.course, res.ele, res.segs, title=""))
+    show_course_profile()
     st.divider()
     c1, c2 = st.columns([1, 3])
     new = c1.selectbox("Løypereferanse (runde som definerer løypa)", labels,
@@ -412,7 +457,7 @@ with tab_course:
 
 # ---------------------------------------------------------------- lap times
 with tab_laps:
-    st.pyplot(plots.lap_times_bar(res.laps_by))
+    show_fig(("laps", run_key), lambda: plots.lap_times_bar(res.laps_by))
     st.divider()
     nmax = max(len(v) for v in res.laps_by.values())
     rows = []
@@ -435,8 +480,9 @@ with tab_seg:
     seg_hl = c3.multiselect("Uthev", athletes, key="seg_hl")
     st.divider()
     from donga.segtable import html_table
-    st.markdown(html_table(res, {NO_KIND[k] for k in shown},
-                           "athletes" if rows_mode.startswith("Utøvere") else "laps", seg_hl),
+    kinds, rmode = {NO_KIND[k] for k in shown}, "athletes" if rows_mode.startswith("Utøvere") else "laps"
+    st.markdown(_memo(("segtable", dark, run_key, tuple(sorted(kinds)), rmode, tuple(seg_hl)),
+                      lambda: html_table(res, kinds, rmode, seg_hl)),
                 unsafe_allow_html=True)
     st.caption("Tidstap = tid bak beste på partiet (per runde, summert over rundene). "
                "(#plass runde 1, runde 2 …). Grønn = best, rød = svakest i hver kolonne. "
@@ -471,4 +517,4 @@ with tab_seg:
         st.caption("Egendefinerte segmenter er i bruk." if st.session_state.get("custom_segs")
                    else "Automatiske segmenter er i bruk.")
     with e2:
-        st.pyplot(plots.course_profile(res.course, res.ele, res.segs, title=""))
+        show_course_profile()

@@ -24,18 +24,14 @@ class Result:
     log: list[str]
 
 
-def analyse(tracks: list[Track], ref: str | None = None, loop: float | None = None,
-            sf_distance: float | None = None, grade_thr: float = 0.02, min_len: float = 50.0,
-            first_from_start: bool = False, max_laps: int | None = None,
-            segments=None) -> Result:
-    """Find laps, align them to a reference lap and split the course into segments.
+def detect_loop(first: Track, loop: float | None = None,
+                sf_distance: float | None = None) -> tuple[float | None, float | None, list[str]]:
+    """Loop length and lap-gate distance in the first file (the expensive part of analyse).
 
-    tracks must already be projected to a common origin (see gpxio.load_all / project_all).
-    sf_distance: lap gate position in the first file (m); None = detect automatically.
-    segments: optional user-defined [(start_m, kind), ...] replacing the automatic split.
+    Depends only on the first track and the user's loop / gate settings, so callers can cache
+    it separately from the cheap per-setting steps (segments, reference lap, ...).
     """
     log = []
-    first = tracks[0]
     loop = loop or estimate_loop_length(first)
     log.append(f"Rundelengde: {loop:.0f} m" if loop else "Rundelengde: ikke funnet (én runde?)")
     if sf_distance is not None and sf_distance > first.d[-1]:
@@ -46,6 +42,24 @@ def analyse(tracks: list[Track], ref: str | None = None, loop: float | None = No
         sf_distance = auto_gate_distance(first, loop)
         if sf_distance > 20:
             log.append(f"Rundepassering funnet automatisk {sf_distance:.0f} m inn i første fil")
+    return loop, sf_distance, log
+
+
+def analyse(tracks: list[Track], ref: str | None = None, loop: float | None = None,
+            sf_distance: float | None = None, grade_thr: float = 0.02, min_len: float = 50.0,
+            first_from_start: bool = False, max_laps: int | None = None,
+            segments=None, detected=None) -> Result:
+    """Find laps, align them to a reference lap and split the course into segments.
+
+    tracks must already be projected to a common origin (see gpxio.load_all / project_all).
+    sf_distance: lap gate position in the first file (m); None = detect automatically.
+    segments: optional user-defined [(start_m, kind), ...] replacing the automatic split.
+    detected: a precomputed detect_loop(tracks[0], loop, sf_distance) result (loop and
+    sf_distance are then ignored).
+    """
+    first = tracks[0]
+    loop, sf_distance, log = detected or detect_loop(first, loop, sf_distance)
+    log = list(log)
     gate = default_gate(first, sf_distance or 0.0)
 
     laps_by = {}

@@ -7,7 +7,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from .align import AlignedLap, Course
+from .align import Course
 from .segments import Segment, segment_times
 
 
